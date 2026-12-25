@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-roots="${PROJECTS_DIRS:-$HOME/code $HOME/w}"
+roots="${SEARCH_DIRS:-$HOME/code $HOME/w $HOME/.config}"
 
 list_dirs() {
   local root
