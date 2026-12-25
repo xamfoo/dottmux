@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+real_pi="$HOME/.local/opt/npm/current/node_modules/.bin/pi"
+
+# Already inside a nono sandbox (for example, called from Pi's bash tool):
+# do not start a second sandbox.
+if [ -n "${NONO_CAP_FILE:-}" ]; then
+  exec "$real_pi" "$@"
+fi
+
+exec nono run \
+  --profile pi \
+  --allow-cwd \
+  --trust-proxy-ca \
+  --proxy-ca-validity 7 \
+  -- "$real_pi" "$@"

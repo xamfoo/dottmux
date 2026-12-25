@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# tmux-resurrect post-save-layout hook.
+#
+# Rewrites Pi panes in the just-written snapshot to an exact, sandbox-wrapped
+# session resume command, using the state file published by the local Pi
+# extension. The snapshot file is replaced atomically. Any problem leaves the
+# original snapshot untouched and still exits 0 so resurrect's save succeeds.
+
+set -u
+
+snapshot="${1:-}"
+if [ -z "$snapshot" ] || [ ! -f "$snapshot" ]; then
+  exit 0
+fi
+
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+wrapper="$script_dir/pi"
+state_dir="${HOME}/.pi/agent/tmux-sessions"
+
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/resurrect-pi-save.XXXXXX")" || exit 0
+tmp_snapshot="${snapshot}.pi-rewrite.$$"
+
+cleanup() {
+  rm -rf "$tmp_dir"
+  rm -f "$tmp_snapshot"
+}
+trap cleanup EXIT
+
+if [ ! -x "$wrapper" ] || ! command -v tmux >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+  exit 0
+fi
+
+panes_file="$tmp_dir/panes"
+ps_file="$tmp_dir/ps"
+replacements_file="$tmp_dir/replacements"
+
+pane_format="#{session_name}"$'\t'"#{window_index}"$'\t'"#{pane_index}"$'\t'"#{pane_id}"$'\t'"#{pane_pid}"$'\t'"#{pane_tty}"
+
+tmux list-panes -a -F "$pane_format" > "$panes_file" 2>/dev/null || exit 0
+ps -eo pid=,ppid=,tty= > "$ps_file" 2>/dev/null || exit 0
+
+single_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+while IFS=$'\t' read -r session_name window_index pane_index pane_id pane_pid pane_tty; do
+  [ -n "${pane_id:-}" ] || continue
+  case "$pane_id" in
+    %[0-9]*) ;;
+    *) continue ;;
+  esac
+  pane_number="${pane_id#%}"
+  case "$pane_number" in
+    ''|*[!0-9]*) continue ;;
+  esac
+  case "${pane_pid:-}" in
+    ''|*[!0-9]*) continue ;;
+  esac
+
+  state_file="$state_dir/pane-${pane_number}.json"
+  [ -f "$state_file" ] || continue
+
+  version="$(jq -r '.version // empty' "$state_file" 2>/dev/null)" || continue
+  [ "$version" = "1" ] || continue
+
+  state_pane="$(jq -r '.pane // empty' "$state_file" 2>/dev/null)" || continue
+  [ "$state_pane" = "$pane_id" ] || continue
+
+  pi_pid="$(jq -r '.pid // empty' "$state_file" 2>/dev/null)" || continue
+  case "$pi_pid" in
+    ''|*[!0-9]*) continue ;;
+  esac
+
+  session_id="$(jq -r '.sessionId // empty' "$state_file" 2>/dev/null)" || continue
+  session_file="$(jq -r '.sessionFile // empty' "$state_file" 2>/dev/null)" || continue
+  [ -n "$session_id" ] && [ -n "$session_file" ] || continue
+  [ -f "$session_file" ] || continue
+
+  header_line="$(head -n 1 "$session_file" 2>/dev/null)" || continue
+  header_id="$(printf '%s\n' "$header_line" | jq -r 'if .type == "session" then (.id // "") else "" end' 2>/dev/null)" || continue
+  [ "$header_id" = "$session_id" ] || continue
+
+  # Ancestry alone ties Pi to this pane's shell: nono runs Pi on an inner pty,
+  # so ps tty for Pi differs from #{pane_tty} even for the right process.
+  if ! awk -v pid="$pi_pid" -v pane_pid="$pane_pid" '
+    { ppid[$1] = $2 }
+    END {
+      if (!(pid in ppid)) exit 1
+      cur = pid
+      for (i = 0; i < 64 && cur != "" && cur != "0" && cur != "1"; i++) {
+        if (cur == pane_pid) exit 0
+        cur = ppid[cur]
+      }
+      exit 1
+    }
+  ' "$ps_file" >/dev/null 2>&1; then
+    continue
+  fi
+
+  command="$wrapper --session $(single_quote "$session_file")"
+  case "$command" in
+    *$'\t'*|*$'\n'*) continue ;;
+  esac
+  printf '%s\t%s\t%s\t%s\n' "$session_name" "$window_index" "$pane_index" "$command" >> "$replacements_file"
+done < "$panes_file"
+
+[ -s "$replacements_file" ] || exit 0
+
+if awk -F '\t' -v OFS='\t' -v repl_file="$replacements_file" '
+  BEGIN {
+    while ((getline line < repl_file) > 0) {
+      if (split(line, part, "\t") < 4) continue
+      if (part[4] != "") {
+        repl[part[1] SUBSEP part[2] SUBSEP part[3]] = part[4]
+      }
+    }
+    close(repl_file)
+  }
+  {
+    if ($1 == "pane") {
+      key = $2 SUBSEP $3 SUBSEP $6
+      if (key in repl) $11 = ":" repl[key]
+    }
+    print
+  }
+' "$snapshot" > "$tmp_snapshot"; then
+  # Keep the rewritten snapshot private since it may contain session paths.
+  chmod 600 "$tmp_snapshot" 2>/dev/null || true
+  mv -f "$tmp_snapshot" "$snapshot" 2>/dev/null || true
+fi
+
+exit 0
