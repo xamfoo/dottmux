@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+roots="${PROJECTS_DIRS:-$HOME/code $HOME/w}"
+
+list_dirs() {
+  local root
+  for root in $roots; do
+    [[ -d "$root" ]] || continue
+    find "$root" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print 2>/dev/null || true
+  done | LC_ALL=C sort -u
+}
+
+target="$(
+  {
+    { tmux list-sessions -F '#S' 2>/dev/null || true; } | sed 's/^/[session] /'
+    list_dirs
+  } | awk 'NF && !seen[$0]++' | fzf --prompt='tmux> '
+)" || exit 0
+
+if [[ "$target" == "[session] "* ]]; then
+  name="${target#\[session\] }"
+else
+  base="$(basename "$target")"
+  name="${base//[^A-Za-z0-9_-]/_}"
+  if ! tmux has-session -t "=$name" 2>/dev/null; then
+    tmux new-session -ds "$name" -c "$target"
+  fi
+fi
+
+if [[ -n "${TMUX-}" ]]; then
+  tmux switch-client -t "=$name"
+else
+  tmux attach-session -t "=$name"
+fi
