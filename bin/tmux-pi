@@ -1,0 +1,143 @@
+#!/bin/bash
+# Sandboxed Pi launcher.
+#
+# Usage:
+#   bin/tmux-pi [-n VALUE]... [--] [PI_ARGS...]
+#   bin/tmux-pi --nono VALUE... -- [PI_ARGS...]
+#   bin/tmux-pi --help
+#
+# Extra nono tokens must come before the first Pi argument. The --nono group
+# form is the shortest: everything after --nono up to the required -- delimiter
+# is passed to `nono run`. Extra args are captured in Pi's tmux state so
+# tmux-resurrect can restore them.
+#
+# -n appends single tokens. Wrapper-owned baseline flags (--profile,
+# --allow-cwd, --trust-proxy-ca, --proxy-ca-validity) cannot be changed this
+# way because nono rejects duplicate flags.
+set -u
+
+real_pi="$HOME/.local/opt/npm/current/node_modules/.bin/pi"
+extra_nono_args=()
+
+show_help() {
+  cat <<'EOF'
+Usage:
+  tmux-pi [-n VALUE]... [--] [PI_ARGS...]
+  tmux-pi --nono VALUE... -- [PI_ARGS...]
+  tmux-pi --help
+
+Launches Pi inside the nono "pi" profile with the baseline flags:
+  nono run --profile pi --allow-cwd --trust-proxy-ca --proxy-ca-validity 7 -- pi ...
+
+Wrapper options (must come before Pi arguments):
+  -n VALUE
+      Append one token to the `nono run` argument list. May be repeated.
+
+  --nono VALUE... --
+      Append all tokens between --nono and the required -- delimiter to the
+      `nono run` argument list. The delimiter is consumed, not passed to Pi.
+
+  --
+      End wrapper option parsing; remaining arguments are passed to Pi.
+
+  -h, --help
+      Show this help and exit. Use `tmux-pi -- --help` for Pi's own help.
+
+Extra nono args are intended for additional grants such as --allow, --read,
+--net, etc. Wrapper-owned baseline flags (--profile, --allow-cwd,
+--trust-proxy-ca, --proxy-ca-validity) cannot be changed via extra args because
+nono rejects duplicate flags. The `--` token cannot be passed as an extra arg.
+
+Extra args are recorded in tmux pane state and restored by tmux-resurrect.
+
+Examples:
+  tmux-pi
+  tmux-pi --session /path/to/session.jsonl
+  tmux-pi --nono --read "$HOME/.config/sh" --
+  tmux-pi --nono --read "$HOME/.config/sh" -- --session /path/to/session.jsonl
+  tmux-pi -n --read -n "$HOME/.config/sh"
+EOF
+}
+
+validate_extra_nono_arg() {
+  case "$1" in
+    --)
+      echo "tmux-pi: extra nono arg cannot be --" >&2
+      exit 2
+      ;;
+    *$'\t'*|*$'\n'*)
+      echo "tmux-pi: extra nono arg cannot contain tabs or newlines" >&2
+      exit 2
+      ;;
+  esac
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      show_help
+      exit 0
+      ;;
+    -n)
+      if [ "$#" -lt 2 ]; then
+        echo "tmux-pi: -n requires a value" >&2
+        exit 2
+      fi
+      value=$2
+      validate_extra_nono_arg "$value"
+      extra_nono_args+=("$value")
+      shift 2
+      ;;
+    --nono)
+      shift
+      while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+        validate_extra_nono_arg "$1"
+        extra_nono_args+=("$1")
+        shift
+      done
+      if [ "$#" -eq 0 ]; then
+        echo "tmux-pi: --nono group must end with --" >&2
+        exit 2
+      fi
+      shift
+      break
+      ;;
+    --)
+      # End wrapper option parsing; do not forward this separator to Pi.
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+pi_args=("$@")
+
+# Already inside a nono sandbox (for example, called from Pi's bash tool):
+# do not start a second sandbox.
+if [ -n "${NONO_CAP_FILE:-}" ]; then
+  exec "$real_pi" ${pi_args[@]+"${pi_args[@]}"}
+fi
+
+if [ "${#extra_nono_args[@]}" -eq 0 ]; then
+  extra_nono_args_json='[]'
+else
+  if [ ! -x /usr/bin/jq ]; then
+    echo "tmux-pi: /usr/bin/jq is required when passing extra nono args" >&2
+    exit 1
+  fi
+  if ! extra_nono_args_json="$(/usr/bin/jq -cn '$ARGS.positional' --args -- ${extra_nono_args[@]+"${extra_nono_args[@]}"})"; then
+    echo "tmux-pi: failed to encode extra nono args" >&2
+    exit 1
+  fi
+fi
+export PI_TMUX_EXTRA_NONO_ARGS="$extra_nono_args_json"
+
+exec nono run \
+  --profile pi \
+  --allow-cwd \
+  --trust-proxy-ca \
+  --proxy-ca-validity 7 \
+  ${extra_nono_args[@]+"${extra_nono_args[@]}"} \
+  -- "$real_pi" ${pi_args[@]+"${pi_args[@]}"}

@@ -25,7 +25,7 @@ function removeState(pane: string): void {
   try {
     rmSync(file, { force: true });
   } catch {
-    // Best effort. The save hook also validates the live process and TTY.
+    // Best effort. The save hook also validates the live process and ancestry.
   }
 }
 
@@ -37,6 +37,24 @@ function writeState(file: string, data: Record<string, unknown>): void {
     renameSync(tmp, file);
   } catch {
     // Never fail a Pi turn or shutdown because tmux bookkeeping failed.
+  }
+}
+
+function extraNonoArgsFromEnv(): string[] {
+  const raw = process.env.PI_TMUX_EXTRA_NONO_ARGS;
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const args: string[] = [];
+    for (const arg of parsed) {
+      if (typeof arg !== "string") return [];
+      if (arg === "--" || arg.includes("\t") || arg.includes("\n")) return [];
+      args.push(arg);
+    }
+    return args;
+  } catch {
+    return [];
   }
 }
 
@@ -64,6 +82,7 @@ function syncState(ctx: ExtensionContext): void {
     pid: process.pid,
     sessionId: ctx.sessionManager.getSessionId(),
     sessionFile,
+    extraNonoArgs: extraNonoArgsFromEnv(),
     cwd: ctx.sessionManager.getCwd(),
     updatedAt: new Date().toISOString(),
   });

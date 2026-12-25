@@ -3,8 +3,9 @@
 #
 # Rewrites Pi panes in the just-written snapshot to an exact, sandbox-wrapped
 # session resume command, using the state file published by the local Pi
-# extension. The snapshot file is replaced atomically. Any problem leaves the
-# original snapshot untouched and still exits 0 so resurrect's save succeeds.
+# extension. Extra nono args captured at launch are preserved. The snapshot
+# file is replaced atomically. Any problem leaves the original snapshot
+# untouched and still exits 0 so resurrect's save succeeds.
 
 set -u
 
@@ -14,10 +15,10 @@ if [ -z "$snapshot" ] || [ ! -f "$snapshot" ]; then
 fi
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
-wrapper="$script_dir/pi"
+wrapper="$script_dir/tmux-pi"
 state_dir="${HOME}/.pi/agent/tmux-sessions"
 
-tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/resurrect-pi-save.XXXXXX")" || exit 0
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/tmux-resurrect-pi-save.XXXXXX")" || exit 0
 tmp_snapshot="${snapshot}.pi-rewrite.$$"
 
 cleanup() {
@@ -26,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ ! -x "$wrapper" ] || ! command -v tmux >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+if [ ! -x "$wrapper" ] || ! command -v tmux >/dev/null 2>&1 || [ ! -x /usr/bin/jq ]; then
   exit 0
 fi
 
@@ -60,25 +61,40 @@ while IFS=$'\t' read -r session_name window_index pane_index pane_id pane_pid pa
   state_file="$state_dir/pane-${pane_number}.json"
   [ -f "$state_file" ] || continue
 
-  version="$(jq -r '.version // empty' "$state_file" 2>/dev/null)" || continue
+  version="$(/usr/bin/jq -r '.version // empty' "$state_file" 2>/dev/null)" || continue
   [ "$version" = "1" ] || continue
 
-  state_pane="$(jq -r '.pane // empty' "$state_file" 2>/dev/null)" || continue
+  state_pane="$(/usr/bin/jq -r '.pane // empty' "$state_file" 2>/dev/null)" || continue
   [ "$state_pane" = "$pane_id" ] || continue
 
-  pi_pid="$(jq -r '.pid // empty' "$state_file" 2>/dev/null)" || continue
+  pi_pid="$(/usr/bin/jq -r '.pid // empty' "$state_file" 2>/dev/null)" || continue
   case "$pi_pid" in
     ''|*[!0-9]*) continue ;;
   esac
 
-  session_id="$(jq -r '.sessionId // empty' "$state_file" 2>/dev/null)" || continue
-  session_file="$(jq -r '.sessionFile // empty' "$state_file" 2>/dev/null)" || continue
+  session_id="$(/usr/bin/jq -r '.sessionId // empty' "$state_file" 2>/dev/null)" || continue
+  session_file="$(/usr/bin/jq -r '.sessionFile // empty' "$state_file" 2>/dev/null)" || continue
   [ -n "$session_id" ] && [ -n "$session_file" ] || continue
   [ -f "$session_file" ] || continue
 
   header_line="$(head -n 1 "$session_file" 2>/dev/null)" || continue
-  header_id="$(printf '%s\n' "$header_line" | jq -r 'if .type == "session" then (.id // "") else "" end' 2>/dev/null)" || continue
+  header_id="$(printf '%s\n' "$header_line" | /usr/bin/jq -r 'if .type == "session" then (.id // "") else "" end' 2>/dev/null)" || continue
   [ "$header_id" = "$session_id" ] || continue
+
+  extra_nono_shell="$(/usr/bin/jq -cr '
+    (.extraNonoArgs // []) as $args
+    | if ($args | type) != "array" then
+        error("invalid extraNonoArgs")
+      elif ($args | map(if type == "string" then (. != "--" and (test("[\\t\\n]") | not)) else false end) | all | not) then
+        error("invalid extraNonoArgs")
+      else
+        if ($args | length) == 0 then
+          ""
+        else
+          "--nono " + ([ $args[] | @sh ] | join(" ")) + " --"
+        end
+      end
+  ' "$state_file" 2>/dev/null)" || continue
 
   # Ancestry alone ties Pi to this pane's shell: nono runs Pi on an inner pty,
   # so ps tty for Pi differs from #{pane_tty} even for the right process.
@@ -97,7 +113,11 @@ while IFS=$'\t' read -r session_name window_index pane_index pane_id pane_pid pa
     continue
   fi
 
-  command="$wrapper --session $(single_quote "$session_file")"
+  command="$wrapper"
+  if [ -n "$extra_nono_shell" ]; then
+    command="$command $extra_nono_shell"
+  fi
+  command="$command --session $(single_quote "$session_file")"
   case "$command" in
     *$'\t'*|*$'\n'*) continue ;;
   esac
